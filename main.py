@@ -1,14 +1,20 @@
+import json
+import re
 from typing import List, Optional
+
 import uvicorn
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
+from langchain_core.prompts import PromptTemplate
+from langchain_ollama import OllamaLLM
+
 from rag_service import get_relevant_context
 
 app = FastAPI(
     title="Healthcare Triage Bot API",
-    description="Backend API for AI-powered Healthcare Triage and Appointment Scheduling with Local RAG",
+    description="Backend API for AI-powered Healthcare Triage and Appointment Scheduling with Local RAG & Ollama LLM",
     version="1.0.0",
 )
 
@@ -26,6 +32,47 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# Initialize Ollama LLM using qwen2.5:3b model
+llm = OllamaLLM(
+    model="qwen2.5:3b",
+    format="json",
+)
+
+# LangChain Prompt Template for Medical Triage Nurse Role
+triage_prompt = PromptTemplate(
+    input_variables=["context", "symptoms", "language"],
+    template="""You are an expert AI medical triage nurse. Your task is to evaluate patient symptoms based strictly on the provided clinical reference guidelines.
+
+CLINICAL REFERENCE GUIDELINES:
+{context}
+
+PATIENT REPORTED SYMPTOMS:
+{symptoms}
+
+REQUESTED RESPONSE LANGUAGE:
+{language}
+
+INSTRUCTIONS:
+1. Evaluate the patient's symptoms against the clinical guidelines.
+2. Determine the triage severity level. It MUST be one of: "Low", "Moderate", "High", or "Emergency".
+3. Formulate a clear, actionable recommendation (e.g., self-care advice, consult a physician within 24-48 hours, or immediate ER / call 911).
+4. Write a compassionate, clear response message for the patient in the requested language ({language}).
+5. Output your response strictly as a JSON object with the keys "severity", "recommendation", and "response_message". Do not include any codeblock formatting or extra text outside the JSON object.
+
+JSON OUTPUT:
+"""
+)
+
+
+def parse_json_response(raw_output: str) -> dict:
+    """Helper to extract and parse JSON from LLM output string."""
+    cleaned = raw_output.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\n?", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\n?```$", "", cleaned)
+        cleaned = cleaned.strip()
+    return json.loads(cleaned)
+
 
 # Pydantic Schemas
 class ChatRequest(BaseModel):
@@ -38,7 +85,6 @@ class ChatResponse(BaseModel):
     recommendation: str = Field(..., description="Actionable recommendation for the patient")
     response_message: str = Field(..., description="Detailed response message generated for the user")
     relevant_context: Optional[List[str]] = Field(default=[], description="Retrieved RAG medical guideline chunks")
-
 
 
 class AppointmentSlot(BaseModel):
@@ -67,40 +113,56 @@ class BookingResponse(BaseModel):
 # API Routes
 @app.get("/")
 def read_root():
-    return {"status": "online", "message": "Healthcare Triage Bot API is running"}
+    return {"status": "online", "message": "Healthcare Triage Bot API with Local RAG & Ollama is running"}
 
 
 @app.post("/api/chat", response_model=ChatResponse)
 def handle_chat(request: ChatRequest):
     """
     Triage chatbot endpoint. Accepts patient query/symptoms, performs local RAG context retrieval,
-    and returns severity, recommendation, and matched medical guidelines context.
+    evaluates using qwen2.5:3b via OllamaLLM as a medical triage nurse, and returns JSON response.
     """
     # 1. Retrieve RAG context chunks matching patient query
     context_chunks = get_relevant_context(request.message, k=3)
+    formatted_context = "\n---\n".join(context_chunks) if context_chunks else "No specific guidelines found."
 
-    user_msg_lower = request.message.lower()
+    # 2. Invoke OllamaLLM with medical triage prompt
+    try:
+        chain = triage_prompt | llm
+        raw_result = chain.invoke({
+            "context": formatted_context,
+            "symptoms": request.message,
+            "language": request.language,
+        })
+        parsed = parse_json_response(raw_result)
 
-    if any(term in user_msg_lower for term in ["thunderclap", "chest pain", "breathing issue", "unconscious", "stroke"]):
-        severity = "Emergency"
-        recommendation = "Please call 911 or go to the nearest emergency room immediately."
-        msg = f"Your reported symptoms ('{request.message}') require immediate emergency medical evaluation."
-    elif any(term in user_msg_lower for term in ["fever", "cough", "headache", "vomiting", "pain"]):
-        severity = "Moderate"
-        recommendation = "Schedule an appointment with a general practitioner within 24-48 hours."
-        msg = f"Thank you for sharing your symptoms. Based on clinical guidelines, physician consultation is advised."
-    else:
-        severity = "Low"
-        recommendation = "Monitor symptoms, rest, and stay hydrated. Consult a doctor if symptoms persist."
-        msg = f"No acute danger detected based on the information provided."
+        severity = str(parsed.get("severity", "Moderate"))
+        recommendation = str(parsed.get("recommendation", "Please consult a healthcare professional."))
+        response_message = str(parsed.get("response_message", raw_result))
+
+    except Exception as e:
+        print(f"[Warning] Ollama/LLM execution fallback triggered: {e}")
+        # Fallback triage evaluation if Ollama service is unreachable or parsing fails
+        user_msg_lower = request.message.lower()
+        if any(term in user_msg_lower for term in ["thunderclap", "chest pain", "breathing issue", "unconscious", "stroke"]):
+            severity = "Emergency"
+            recommendation = "Please call 911 or go to the nearest emergency room immediately."
+            response_message = f"Your reported symptoms ('{request.message}') require immediate emergency medical evaluation."
+        elif any(term in user_msg_lower for term in ["fever", "cough", "headache", "vomiting", "pain"]):
+            severity = "Moderate"
+            recommendation = "Schedule an appointment with a general practitioner within 24-48 hours."
+            response_message = f"Based on your symptoms, physician consultation within 24-48 hours is recommended."
+        else:
+            severity = "Low"
+            recommendation = "Monitor symptoms, rest, and stay hydrated. Consult a doctor if symptoms persist."
+            response_message = f"No acute danger detected based on the information provided."
 
     return ChatResponse(
         severity=severity,
         recommendation=recommendation,
-        response_message=msg,
+        response_message=response_message,
         relevant_context=context_chunks,
     )
-
 
 
 @app.get("/api/appointments/slots", response_model=List[AppointmentSlot])
