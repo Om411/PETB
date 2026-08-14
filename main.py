@@ -3,20 +3,64 @@ import re
 from typing import List, Optional
 
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, Depends, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
 
 from langchain_core.prompts import PromptTemplate
 from langchain_ollama import OllamaLLM
 
+from database import Base, SessionLocal, engine
+import models
 from rag_service import get_relevant_context
+
+# Generate database tables automatically on application startup
+models.Base.metadata.create_all(bind=engine)
+
+
+# Dependency to get DB session
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+def seed_dummy_appointments():
+    """Populates database with 5 dummy 'available' appointment slots if table is empty."""
+    db = SessionLocal()
+    try:
+        count = db.query(models.Appointment).count()
+        if count == 0:
+            dummy_slots = [
+                models.Appointment(patient_name=None, date="2026-08-15", time_slot="09:00 AM", doctor_id="DOC-101", status="available"),
+                models.Appointment(patient_name=None, date="2026-08-15", time_slot="11:30 AM", doctor_id="DOC-101", status="available"),
+                models.Appointment(patient_name=None, date="2026-08-15", time_slot="02:00 PM", doctor_id="DOC-102", status="available"),
+                models.Appointment(patient_name=None, date="2026-08-16", time_slot="10:00 AM", doctor_id="DOC-103", status="available"),
+                models.Appointment(patient_name=None, date="2026-08-16", time_slot="03:30 PM", doctor_id="DOC-103", status="available"),
+            ]
+            db.add_all(dummy_slots)
+            db.commit()
+            print("[Database] Successfully populated database with 5 dummy available appointment slots.")
+    except Exception as e:
+        print(f"[Warning] Error during database seeding: {e}")
+    finally:
+        db.close()
+
 
 app = FastAPI(
     title="Healthcare Triage Bot API",
     description="Backend API for AI-powered Healthcare Triage and Appointment Scheduling with Local RAG & Ollama LLM",
     version="1.0.0",
 )
+
+
+@app.on_event("startup")
+def on_startup():
+    seed_dummy_appointments()
+
 
 # CORS Configuration
 origins = [
@@ -88,16 +132,19 @@ class ChatResponse(BaseModel):
 
 
 class AppointmentSlot(BaseModel):
-    id: str = Field(..., description="Unique ID for the slot")
-    doctor_name: str = Field(..., description="Name of the healthcare provider")
-    specialty: str = Field(..., description="Specialty of the healthcare provider")
+    id: int = Field(..., description="Unique ID for the slot")
+    patient_name: Optional[str] = Field(default=None, description="Name of patient if booked")
     date: str = Field(..., description="Date of the slot (YYYY-MM-DD)")
-    time: str = Field(..., description="Time of the slot (e.g., 10:00 AM)")
-    available: bool = Field(default=True, description="Availability status")
+    time_slot: str = Field(..., description="Time slot (e.g., 10:00 AM)")
+    doctor_id: str = Field(..., description="Doctor or provider identifier")
+    status: str = Field(default="available", description="Availability status ('available' or 'booked')")
+
+    class Config:
+        from_attributes = True
 
 
 class BookingRequest(BaseModel):
-    slot_id: str = Field(..., description="ID of the slot to book")
+    appointment_id: int = Field(..., description="ID of the appointment slot to book")
     patient_name: str = Field(..., description="Full name of the patient")
     patient_email: Optional[str] = Field(default=None, description="Email address")
     patient_phone: Optional[str] = Field(default=None, description="Phone number")
@@ -166,56 +213,44 @@ def handle_chat(request: ChatRequest):
 
 
 @app.get("/api/appointments/slots", response_model=List[AppointmentSlot])
-def get_appointment_slots():
+def get_appointment_slots(db: Session = Depends(get_db)):
     """
-    Retrieves available doctor appointment slots.
+    Retrieves all available doctor appointment slots from SQLite database.
     """
-    mock_slots = [
-        AppointmentSlot(
-            id="slot-101",
-            doctor_name="Dr. Sarah Jenkins",
-            specialty="General Medicine",
-            date="2026-08-15",
-            time="09:00 AM",
-            available=True,
-        ),
-        AppointmentSlot(
-            id="slot-102",
-            doctor_name="Dr. Sarah Jenkins",
-            specialty="General Medicine",
-            date="2026-08-15",
-            time="11:30 AM",
-            available=True,
-        ),
-        AppointmentSlot(
-            id="slot-103",
-            doctor_name="Dr. Michael Chang",
-            specialty="Cardiology",
-            date="2026-08-15",
-            time="02:00 PM",
-            available=True,
-        ),
-        AppointmentSlot(
-            id="slot-104",
-            doctor_name="Dr. Emily Watson",
-            specialty="Pediatrics",
-            date="2026-08-16",
-            time="10:00 AM",
-            available=True,
-        ),
-    ]
-    return mock_slots
+    slots = db.query(models.Appointment).filter(models.Appointment.status == "available").all()
+    return slots
 
 
 @app.post("/api/appointments/book", response_model=BookingResponse)
-def book_appointment(booking: BookingRequest):
+def book_appointment(booking: BookingRequest, db: Session = Depends(get_db)):
     """
-    Books an appointment slot for a patient.
+    Books an appointment slot for a patient by appointment_id, updating status to 'booked' in SQLite database.
     """
+    slot = db.query(models.Appointment).filter(models.Appointment.id == booking.appointment_id).first()
+
+    if not slot:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Appointment slot ID {booking.appointment_id} not found."
+        )
+
+    if slot.status != "available":
+        raise HTTPException(
+            status_code=400,
+            detail=f"Appointment slot ID {booking.appointment_id} is already booked."
+        )
+
+    # Update slot status to 'booked' and save patient name
+    slot.status = "booked"
+    slot.patient_name = booking.patient_name
+
+    db.commit()
+    db.refresh(slot)
+
     return BookingResponse(
         success=True,
-        message=f"Appointment for {booking.patient_name} successfully booked for slot {booking.slot_id}.",
-        booking_id="BK-98421",
+        message=f"Appointment for '{booking.patient_name}' successfully booked for slot #{slot.id}.",
+        booking_id=str(slot.id),
     )
 
 
